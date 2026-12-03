@@ -1,0 +1,73 @@
+name: Local AI set-up test
+on:
+  workflow_dispatch:   # runs only when a person presses the button
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      MODEL: qwen3.5:4b
+      OLLAMA_HOST: 127.0.0.1:11434
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check our own marking first
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          python run_test.py selftest
+      - name: Machine
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Tee-Object results/machine.txt; "RAM GB: $([int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB))" | Tee-Object results/machine.txt -Append; Get-PSDrive C | Select-Object Used,Free | Tee-Object results/machine.txt -Append
+      - name: Start the traffic log
+        run: ./traffic.ps1 on
+      - name: Install both programs (timed, checksums must match)
+        run: |
+          $ErrorActionPreference='Stop'; $t=Get-Date; $d=$env:RUNNER_TEMP
+          $items=@(
+           @('https://github.com/ollama/ollama/releases/download/v0.40.19/OllamaSetup.exe','8b5714e2516809bd8b95d136d42846df2d98b87df514cd5508eb69b5e5f43143','/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES'),
+           @('https://github.com/Mintplex-Labs/anything-llm/releases/download/v1.20.0/AnythingLLMDesktop.exe','63dad00f576986d5403a3ff5f354192347ecafdbb885e10168e3d8b77c725f55','/S'))
+          foreach($i in $items){ $f=Join-Path $d (Split-Path $i[0] -Leaf); curl.exe -sSfL --retry 3 -o $f $i[0]; if($LASTEXITCODE){throw "download failed $($i[0])"}
+            if((Get-FileHash $f).Hash.ToLower() -ne $i[1]){throw "wrong checksum $f"}
+            $s=Get-AuthenticodeSignature $f; "$(Split-Path $f -Leaf) signature: $($s.Status) $($s.SignerCertificate.Subject)" | Tee-Object results/install.txt -Append
+            $p=Start-Process $f -ArgumentList $i[2..($i.Count-1)] -PassThru
+            if(-not $p.WaitForExit(1200000)){ $p.Kill(); throw "installer still waiting after 20 minutes: $f" }
+            if($p.ExitCode){throw "installer said $($p.ExitCode): $f"}; Remove-Item $f }
+          "Install minutes (download included, big AI file not included): $([math]::Round(((Get-Date)-$t).TotalMinutes,1))" | Tee-Object results/install.txt -Append
+          $o="$env:LOCALAPPDATA\Programs\Ollama"; if(-not(Test-Path "$o\ollama.exe")){throw 'Ollama not found'}; $o | Add-Content $env:GITHUB_PATH
+          $a=Get-ChildItem "$env:LOCALAPPDATA\Programs",$env:ProgramFiles -Recurse -Filter 'AnythingLLM.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if(-not $a){throw 'AnythingLLM not found'}; "AnythingLLM at $($a.FullName)" | Tee-Object results/install.txt -Append; "ANY=$($a.FullName)" | Add-Content $env:GITHUB_ENV
+      - name: Start the AI and fetch the small model
+        run: |
+          if(-not(Get-Process ollama -ErrorAction SilentlyContinue)){ Start-Process ollama -ArgumentList serve -WindowStyle Hidden }
+          $up=$false; foreach($n in 1..60){ try{ Invoke-RestMethod http://127.0.0.1:11434/api/version | Tee-Object results/ollama.txt; $up=$true; break }catch{ Start-Sleep 2 } }; if(-not $up){throw 'Ollama did not start'}
+          $t=Get-Date; ollama pull $env:MODEL; if($LASTEXITCODE){throw 'pull failed'}; "Model fetch minutes: $([math]::Round(((Get-Date)-$t).TotalMinutes,1))" | Tee-Object results/install.txt -Append
+          ollama list | Tee-Object results/ollama.txt -Append
+          ollama show $env:MODEL --license | Set-Content results/model_licence.txt
+          if(-not(Select-String 'Apache License' results/model_licence.txt)){throw 'model licence is not Apache: stop and read it'}
+      - name: Does AnythingLLM open and stay open for 2 minutes (no screen checked)
+        continue-on-error: true
+        run: |
+          $p=Start-Process $env:ANY -PassThru; Start-Sleep 120; $live=@(Get-Process AnythingLLM -ErrorAction SilentlyContinue).Count
+          "AnythingLLM processes after 2 minutes: $live" | Tee-Object results/install.txt -Append; if(-not $live){ throw 'it closed' }
+      - name: 20 made-up papers
+        id: papers
+        continue-on-error: true
+        run: python -X utf8 run_test.py $env:MODEL results/papers.json
+      - name: 15 quiet minutes, then list outside connections
+        if: always()
+        run: Start-Sleep 900; ./traffic.ps1 report results/traffic.csv | Tee-Object results/traffic.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results
+          path: results
+          retention-days: 14
+      - name: Final mark
+        if: steps.papers.outcome != 'success'
+        run: throw 'The papers test did not pass'
