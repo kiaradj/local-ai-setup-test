@@ -8,7 +8,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 150
     env:
-      MODEL: qwen3.5:4b
+      MODEL: qwen3.5:9b
       OLLAMA_HOST: 127.0.0.1:11434
     defaults:
       run:
